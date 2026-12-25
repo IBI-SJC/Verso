@@ -2,6 +2,9 @@
 use tauri::{AppHandle, Emitter};
 use std::sync::Mutex;
 
+#[cfg(windows)]
+mod window_icon;
+
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
@@ -24,7 +27,11 @@ fn get_valor(state: tauri::State<AppState>) -> String {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(window_icon::init());
+
+    builder
         .manage(AppState {
             reference: Mutex::new(String::new()),
         })
