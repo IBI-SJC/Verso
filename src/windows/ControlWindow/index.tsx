@@ -1,4 +1,3 @@
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./style.css"
 import { useAppState } from "../../contexts/VerseReferenceContext";
@@ -11,8 +10,8 @@ import { invoke } from "@tauri-apps/api/core";
 import getAdjacentVerse from "../../utils/getAdjacentVerse";
 import ACF from "../../acf.json"
 import getVerseByReference from "../../utils/getVerseByReference";
-
-const CAPTION_WINDOW = 'caption-window'
+import ensureCaptionWindow from "../../utils/ensureCaptionWindow";
+import closeApplication from "../../utils/closeApplication";
 
 function formatReferenceQuery(ref: VerseReference) {
   return `${ABBR_TO_BOOK[ref.book]} ${ref.chapter}:${ref.verse}`;
@@ -30,14 +29,29 @@ export default function ControlWindow() {
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<(HTMLLIElement | null)[]>([]);
   const isEnsuringCaptionWindow = useRef(false);
-  // Evita reentrância: se o handler de close for chamado de novo
-  // enquanto já estamos fechando, não tentamos fechar a legenda 2x.
   const isClosingApp = useRef(false);
 
   const isPaused = reference === null && pausedReference !== null;
 
   useEffect(() => {
     inputRef.current?.focus();
+
+    ensureCaptionWindow(isEnsuringCaptionWindow, setIsCaptionOpen);
+  
+    const mainWindow = getCurrentWindow();
+    let unlisten: (() => void) | undefined;
+
+    mainWindow.onCloseRequested(async (event) => closeApplication(
+      mainWindow,
+      event,
+      isClosingApp,
+    )).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {
@@ -46,96 +60,35 @@ export default function ControlWindow() {
     });
   }, [selectedIndex, results]);
 
-  async function ensureCaptionWindow() {
-    if (isEnsuringCaptionWindow.current) {
-      return;
-    }
-
-    isEnsuringCaptionWindow.current = true;
-
-    try {
-      const existing = await WebviewWindow.getByLabel(CAPTION_WINDOW);
-      if (existing) {
-        setIsCaptionOpen(true);
-        return;
-      }
-
-      const captionWindow = new WebviewWindow(CAPTION_WINDOW, {
-        url: '/caption',
-        title: 'Exibição de versículo',
-        width: 1400,
-        height: 300,
-        decorations: false,
-        transparent: true,
-        shadow: false,
-      });
-
-      captionWindow.setAlwaysOnBottom(true);
-
-      await new Promise<void>((resolve) => {
-        captionWindow.once('tauri://created', () => {
-          console.log('Janela de legenda criada com sucesso');
-          setIsCaptionOpen(true);
-          resolve();
-        });
-
-        captionWindow.once('tauri://error', (e) => {
-          console.error('Erro ao criar janela de legenda:', e);
-          resolve();
-        });
-      });
-
-      captionWindow.once('tauri://destroyed', () => {
-        setIsCaptionOpen(false);
-      });
-    } finally {
-      isEnsuringCaptionWindow.current = false;
-    }
-  }
-
-  useEffect(() => {
-    ensureCaptionWindow();
-  }, []);
-
   useEffect(() => {
     invoke('set_valor', { reference: JSON.stringify(reference) });
-    ensureCaptionWindow();
+    ensureCaptionWindow(isEnsuringCaptionWindow, setIsCaptionOpen);
+
+    if(!reference) {
+      return
+    }
+
+    setQuery(formatReferenceQuery(reference))
+
+    setTimeout(() => {
+      inputRef.current?.select();
+    }, 10)
   }, [reference])
 
-  // Ao fechar a janela principal, fecha também a de legenda antes de
-  // permitir que o processo/app termine.
   useEffect(() => {
-    const mainWindow = getCurrentWindow();
-    let unlisten: (() => void) | undefined;
+    if(!pausedReference) {
+      return
+    }
+    const newQuery = formatReferenceQuery(pausedReference)
 
-    mainWindow.onCloseRequested(async (event) => {
-      if (isClosingApp.current) {
-        return;
-      }
-      isClosingApp.current = true;
+    setQuery(newQuery)
+    setResults(searchVerse(newQuery, ACF as Bible, history));
+    setSelectedIndex(0)
 
-      // Impede o fechamento imediato da principal para dar tempo
-      // de fechar a legenda de forma coordenada.
-      event.preventDefault();
-
-      try {
-        const captionWindow = await WebviewWindow.getByLabel(CAPTION_WINDOW);
-        if (captionWindow) {
-          await captionWindow.close();
-        }
-      } catch (e) {
-        console.error('Erro ao fechar janela de legenda:', e);
-      } finally {
-        await mainWindow.destroy();
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    return () => {
-      unlisten?.();
-    };
-  }, []);
+    setTimeout(() => {
+      inputRef.current?.select();
+    }, 10)
+  }, [pausedReference])
 
   function handleVerseSearch(event: ChangeEvent<HTMLInputElement>) {
     const value = event.target.value;
@@ -152,12 +105,17 @@ export default function ControlWindow() {
   }
 
   function handleGoToAdjacentVerse(direction: 'prev' | 'next') {
-    if(!reference) {
+    if(!reference && !results.length) {
+      return
+    }
+    const newVerse = getAdjacentVerse(ACF as Bible, reference ?? results[selectedIndex], direction)
+
+    if(!newVerse) {
       return
     }
 
-    const newVerse = getAdjacentVerse(ACF as Bible, reference, direction)
-    if(!newVerse) {
+    if(!reference) {
+      setPausedReference(newVerse)
       return
     }
 
@@ -175,11 +133,6 @@ export default function ControlWindow() {
     }
 
     setPausedReference(newVerse)
-
-    const newQuery = formatReferenceQuery(newVerse);
-    setQuery(newQuery);
-    setResults(searchVerse(newQuery, ACF as Bible, history));
-    setSelectedIndex(0);
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLInputElement>) {
@@ -221,11 +174,8 @@ export default function ControlWindow() {
         event.preventDefault();
         if (reference) {
           setPausedReference(reference);
-
           const newQuery = formatReferenceQuery(reference);
-          setQuery(newQuery);
           setResults(searchVerse(newQuery, ACF as Bible, history));
-          setSelectedIndex(0);
         }
         setReference(null);
         break;
